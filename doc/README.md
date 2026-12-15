@@ -15,9 +15,11 @@ com checkpointing por nó.
 | [jury.md](jury.md) | Estágio 3 — painel de juízes (LLM + Typesafe), votação majoritária por critério booleano, human-in-the-loop |
 | [metrics.md](metrics.md) | Estágio 4 — consolidação da nota final ponderada; módulos de composição/threshold ainda não usados pelo pipeline atual |
 | [memory_manager.md](memory_manager.md) | Cache, histórico, detecção de erros, calibração e persistência em PostgreSQL |
-| [shared.md](shared.md) | Infraestrutura compartilhada: cliente LLM, gestão de prompts (Langfuse), cliente Typesafe, utilitários, logging |
+| [shared.md](shared.md) | Infraestrutura compartilhada: cliente LLM, classificador JSON, gestão de prompts (Langfuse), cliente Typesafe, emojis, utilitários, logging |
 | [config.md](config.md) | Todas as variáveis de ambiente/configuração (`src/config.py`) |
 | [legacy_main.md](legacy_main.md) | `src/main.py` — implementação antiga/paralela do agente, não é o caminho usado em produção |
+| [Coleta de rubricas…](Coleta%20de%20rubricas%20para%20o%20Adaptive%20LLM-as-a-Jury%20Agent.md) | Relatório (out/2026) de como a biblioteca de 181 rubricas em `data/rubrics/` foi montada — o uso dela no código está em [rule_generator.md](rule_generator.md#o-que-o-catálogo-vem-carregado-com) |
+| [diagrams/](diagrams/) | Diagrama da arquitetura agêntica (`.mmd` fonte, `.svg`/`.png` renderizados) — ver [agent.md](agent.md#diagrama-da-arquitetura-agêntica) |
 
 ## Visão geral do pipeline
 
@@ -46,7 +48,10 @@ salva um snapshot do estado após cada nó.
   direta ao grafo) sobre um dataset inteiro (lista de conversas exportadas do
   Langfuse), escrevendo o resultado estruturado incrementalmente em JSON. É o
   caminho recomendado para avaliação em lote: schema garantido, sem passar
-  pelo front-end conversacional.
+  pelo front-end conversacional. Flags: `--dataset`, `--output`,
+  `--item-id` (só um item) e `--use-agent` (passa pelo `deepagents`). Sem
+  o arquivo de dataset, roda uma conversa de exemplo embutida. Um item que
+  levanta exceção vira `{"id": ..., "error": "..."}` e o lote continua.
 - **`src.agent.evaluate_conversation`** — mesma coisa, mas via o agente
   conversacional (`deepagents`), que chama a ferramenta `run_thesis_pipeline`
   internamente. Útil para testar/demonstrar o front-end; para uso
@@ -102,8 +107,16 @@ partes:
   `EvaluatorPanel` dispara os juízes num `ThreadPoolExecutor` (um por
   provider), então a latência do estágio 3 é a do juiz mais lento, não a
   soma. E cada juiz é construído com `fallbacks=()`: diferente do resto do
-  pipeline, um provider fora do ar faz o juiz **sair da votação** em vez de
-  cair no modelo de outro vendor. Ver [jury.md](jury.md).
+  pipeline, um provider fora do ar **não** cai no modelo de outro vendor.
+  ⚠️ Mas o painel também não isola a falha: **um juiz que levanta derruba a
+  avaliação inteira**, em vez de sair da votação. E os três providers sempre
+  viram juízes, com ou sem credencial — num ambiente sem Typesafe
+  configurado, toda avaliação falha no estágio 3. Ver
+  [jury.md](jury.md#falhas-de-um-juiz) e
+  [config.md](config.md#júri-evaluatorpanel).
+- **Uma resposta com vários parágrafos é avaliada só pelo último.** A
+  conversa é quebrada em `\n\n`, e um bloco sem `User:`/`Assistant:` vira
+  um turno de assistente à parte. Ver [agent.md](agent.md#nodespy--pipelinenodes-e-os-4-nós).
 - **Prompts são gerenciados pelo Langfuse**, não só pelo texto em
   `src/shared/llm/prompts.py`: uma vez publicado lá, a versão do Langfuse
   tem prioridade sobre o default local. Editar o texto em `prompts.py` não
@@ -111,7 +124,24 @@ partes:
   [shared.md](shared.md).
 - **Módulos instanciados mas não usados pelo pipeline atual**:
   `CalibrationManager` (memory_manager) e `JuryComposition`/
-  `ThresholdCalculator` (metrics) existem e são usados por `main.py`
-  (legado), mas o `PipelineNodes`/LangGraph atual não os chama.
+  `ThresholdCalculator` (metrics) existem e são instanciados por `main.py`
+  (legado), mas nem lá nem no `PipelineNodes`/LangGraph atual algum método
+  deles é chamado. Quatro templates de prompt (`context_analysis`,
+  `rule_generation`, `jury_evaluation`, `metrics_aggregation`) também são
+  órfãos ([shared.md](shared.md#llmpromptspy--promptmanager)).
 - **`shared/infra/`** (`VectorStore`, `InMemoryQueue`, `TaskProcessor`) são
   placeholders não conectados a nada no pipeline real.
+- **Vários números da saída hoje são constantes ou quase**, por limitações
+  do código atual, não da conversa avaliada:
+  - `final.accuracy` é sempre 5.0 com confiança 0.0: nada carrega dados
+    anotados ([jury.md](jury.md#accuracypy--accuracycalculator)).
+  - `nota_confianca_global` nunca passa de 0.7, pelo mesmo motivo
+    ([metrics.md](metrics.md)).
+  - `complexity_score` satura (até `"User: hi"` dá ~8.8), então
+    `final.context` fica perto de 5.8 e o critério `Technical Depth` entra
+    em quase toda rubrica
+    ([context_analysis.md](context_analysis.md#complexitypy--complexityanalyzer)).
+  - O limiar efetivo de revisão humana é 0.9, não 0.7
+    ([jury.md](jury.md#hitlpy--humanintheloop)).
+  - O `ErrorDetector` loga "Found 2 evaluation errors" em toda run
+    ([memory_manager.md](memory_manager.md#error_detectionpy--errordetector)).

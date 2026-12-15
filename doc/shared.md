@@ -10,9 +10,17 @@ para que um campo indisponível nunca derrube a análise inteira.
 
 `JSONClassifier.call(template_name, trace_name, failures, **variables)` é
 esse laço, usado por `context_analysis/semantic.py` e
-`context_analysis/intent.py`. As funções `clean_string_list` / `clean_score` /
-`clean_confidence` normalizam o que o classificador devolve (é saída de
-modelo: pode vir no tipo errado, fora de faixa, duplicada ou em branco).
+`context_analysis/intent.py`. Ele falha (devolve `None` e registra o nome
+do prompt) quando o template não existe, a chamada levanta, a resposta é
+vazia, não contém `{...}`, não é JSON válido ou não é um objeto. As funções
+`clean_string_list` / `clean_score` / `clean_confidence` normalizam o que o
+classificador devolve (é saída de modelo: pode vir no tipo errado, fora de
+faixa, duplicada ou em branco); `clean_confidence` trata confiança ausente
+como `0.0`.
+
+Sem `llm_client` explícito, o cliente é criado com
+`max_tokens=CLASSIFIER_LLM_MAX_TOKENS` (default 8000) — ver
+[config.md](config.md#classificadores-do-pipeline).
 
 ⚠️ Usa `CLASSIFIER_LLM_TEMPERATURE` (default **0.0**), não o
 `LLM_TEMPERATURE` global (0.7): classificar não é gerar — escolher um rótulo
@@ -78,6 +86,10 @@ Pontos importantes:
   (`finish_reason == "length"`), `_content_of` loga um aviso nomeando o
   modelo, o limite atingido e quantos tokens foram para raciocínio, para a
   causa não ficar invisível em quem só recebe a string vazia.
+- `kwargs` extras de `call` vão direto para `chat.completions.create`. É
+  assim que os chamadores passam `name=`, `metadata=` e `langfuse_prompt=`
+  (consumidos pelo wrapper `langfuse.openai`, para nomear o trace e ligar a
+  geração à versão do prompt no Langfuse).
 - `acall(...)`: mesma coisa, assíncrono.
 - Cada instância de `LLMEvaluator` (em `jury/evaluators.py`) cria seu
   próprio `LLMClient`, então cada provider descobre suas próprias manias
@@ -110,17 +122,17 @@ configurado.
 
 ## `llm/prompts.py` — `PromptManager`
 
-Gerencia todos os templates de prompt do pipeline (`context_analysis`,
-`rule_generation`, `jury_evaluation` *(órfão — não é chamado por nenhum
-evaluator hoje)*, `metrics_aggregation`, `dynamic_criteria_generation`,
-`llm_evaluation`, os três classificadores semânticos
-`semantic_key_phrase_extraction` / `semantic_summary_generation` /
-`semantic_sentiment_classification`, e os quatro de intenção
-`intent_user_classification` / `intent_user_classification_closed_set` /
-`intent_assistant_objectives` / `intent_alignment_scoring` — ver
-`doc/context_analysis.md`), com
+Gerencia todos os templates de prompt do pipeline, com
 **Langfuse Prompt Management como fonte de verdade** e o texto em
-`_DEFAULT_PROMPTS` (neste arquivo) como fallback/seed.
+`_DEFAULT_PROMPTS` (neste arquivo) como fallback/seed. São 13 templates:
+
+| Template | Quem usa |
+|---|---|
+| `llm_evaluation` | `LLMEvaluator` (júri) — ver [jury.md](jury.md) |
+| `dynamic_criteria_generation` | `CriteriaGenerator` — ver [rule_generator.md](rule_generator.md) |
+| `semantic_key_phrase_extraction`, `semantic_summary_generation`, `semantic_sentiment_classification` | `SemanticAnalyzer` |
+| `intent_user_classification`, `intent_user_classification_closed_set`, `intent_assistant_objectives`, `intent_alignment_scoring` | `IntentAnalyzer` — ver [context_analysis.md](context_analysis.md) |
+| `context_analysis`, `rule_generation`, `jury_evaluation`, `metrics_aggregation` | **ninguém** — órfãos de uma versão anterior em que cada estágio era um prompt. Continuam sendo publicados por `push_prompts_to_langfuse.py`, mas nenhum código chama `format_prompt`/`get_prompt_client` com esses nomes |
 
 ⚠️ **Pegadinha importante**: `get_prompt_client(name)` sempre tenta o
 Langfuse primeiro (`langfuse.get_prompt(name, fallback=...)`). Se o prompt
@@ -165,7 +177,17 @@ Funções puras usadas por vários módulos:
   ..."` que todo o resto do pipeline espera. Pula mensagens `role=="system"`.
 - `parse_conversation_turns(conversation, delimiter="\n\n")`: parseia de
   volta pra lista de `{role, content}` — usado por `nodes.py` pra extrair a
-  última resposta do assistente e a pergunta do usuário anterior.
+  última resposta do assistente e a pergunta do usuário anterior, e por
+  `semantic.py` para os documentos do TF-IDF de `topics`. ⚠️ Um bloco que
+  não começa com `User:`/`Assistant:` vira turno **`assistant`**, e o
+  `replace` tira **toda** ocorrência do marcador de dentro do bloco, não só
+  o prefixo. Uma resposta com parágrafos separados por linha em branco vira
+  vários turnos de assistente, e `nodes.py` avalia **só o último
+  parágrafo** como `response`. (O `intent.py` tem um regex próprio para não
+  herdar esse default; ver
+  [context_analysis.md](context_analysis.md#três-jeitos-de-separar-turnos).)
+- `preprocess_text(text)`: minúsculas, remove diacríticos (NFKD) e colapsa
+  espaços — normalização usada antes do TF-IDF/vocabulário no estágio 1.
 - `calculate_average`/`calculate_weighted_average`: usadas por
   `metrics/final_score.py`, `metrics/composition.py`,
   `memory_manager/calibration.py`.
@@ -173,6 +195,22 @@ Funções puras usadas por vários módulos:
   devolvem `default`/`"{}"` em erro, logando um warning.
 - `truncate_text`, `timestamp_now`, `format_metrics`: utilitários menores de
   formatação/exibição.
+
+## `emoji.py`
+
+Extração e classificação de emojis por regex (`EMOJI_PATTERN`, faixas
+Unicode de emoticons, pictogramas, dingbats, etc.), sem LLM:
+
+- `extract_emojis(text)`, `count_emoji_frequency(texts)`: usados pelo
+  `StructuralAnalyzer` (`user_emoji_analysis`/`assistant_emoji_analysis`).
+- `classify_emoji_sentiment(emoji)`: `positive`/`negative`/`neutral` por
+  pertencimento a dois conjuntos fixos (`POSITIVE_EMOJIS`,
+  `NEGATIVE_EMOJIS`); qualquer outro emoji é `neutral`.
+- `analyze_emoji_sentiment(text)`: contagem por sentimento — é o
+  `emoji_sentiment` do `SemanticAnalyzer`.
+
+Emojis com seletor de variação (ex: `❤️` = `❤` + U+FE0F) são casados pelo
+caractere base, que é o que está nos conjuntos.
 
 ## `logger.py`
 

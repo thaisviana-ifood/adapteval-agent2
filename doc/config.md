@@ -8,18 +8,25 @@ projeto) com defaults sensatos. `validate_config()` só checa se
 
 | Variável | Default | Uso |
 |---|---|---|
-| `PROJECT_ROOT`, `DATA_DIR`, `RAW_DATA_DIR`, `ANNOTATED_DATA_DIR`, `OUTPUT_DATA_DIR` | relativos a `src/config.py` | Criados automaticamente no import (`mkdir(parents=True, exist_ok=True)`). `scripts/run_deep_agent.py` usa `RAW_DATA_DIR`/`OUTPUT_DATA_DIR` como defaults de `--dataset`/`--output`. |
+| `PROJECT_ROOT`, `DATA_DIR`, `RAW_DATA_DIR`, `ANNOTATED_DATA_DIR`, `OUTPUT_DATA_DIR` | relativos a `src/config.py` | `RAW_DATA_DIR`/`ANNOTATED_DATA_DIR`/`OUTPUT_DATA_DIR` são criados automaticamente no import (`mkdir(parents=True, exist_ok=True)`). `scripts/run_deep_agent.py` usa `RAW_DATA_DIR`/`OUTPUT_DATA_DIR` como defaults de `--dataset`/`--output`. `ANNOTATED_DATA_DIR` não é lido por ninguém — o `AccuracyCalculator` não carrega dados dali (ver [jury.md](jury.md#accuracypy--accuracycalculator)) |
 
-## LLM do agente conversacional (não é o júri)
+## LLM padrão (`LLMClient` default e agente conversacional)
 
-| Variável | Default | Uso |
-|---|---|---|
-| `LLM_MODEL` | `deepseek-v4-pro` | Modelo do `deep_agent.py` (front-end conversacional), lido de `LLM_MODEL` |
-| `LLM_API_KEY` | via `DEEP_SEEK_API_KEY` | idem |
-| `LLM_BASE_URL` | `https://api.deepseek.com` | idem |
-| `LLM_TEMPERATURE` | `0.7` | idem |
-| `LLM_MAX_TOKENS` | `2048` | idem — **não** é o orçamento usado pelos juízes nem pelos classificadores do pipeline, ver `JURY_LLM_MAX_TOKENS` e `CLASSIFIER_LLM_MAX_TOKENS` |
-| `LLM_TIMEOUT` | `60` (s) | idem |
+Estes valores são os defaults do construtor de `LLMClient`
+([shared.md](shared.md#llmclientpy--llmclient)) — ou seja, o modelo
+primário de **todo** cliente que não passa `model`/`api_key`/`base_url`
+explícitos (`TaskClassifier`, `CriteriaGenerator`, os classificadores do
+estágio 1) — e também o modelo do `deep_agent.py`. Os juízes **não** usam
+estes valores: cada um recebe o seu de `JURY_PROVIDERS`.
+
+| Variável (constante) | Env lida | Default | Observação |
+|---|---|---|---|
+| `LLM_MODEL` | `LLM_MODEL` | `deepseek-v4-pro` | |
+| `LLM_API_KEY` | `DEEP_SEEK_API_KEY` | `""` | Não existe env `LLM_API_KEY`: a constante lê a chave da DeepSeek |
+| `LLM_BASE_URL` | `DEEP_SEEK_BASE_URL` | `https://api.deepseek.com` | Idem: não existe env `LLM_BASE_URL` |
+| `LLM_TEMPERATURE` | `LLM_TEMPERATURE` | `0.7` | Os classificadores sobrescrevem com `CLASSIFIER_LLM_TEMPERATURE` |
+| `LLM_MAX_TOKENS` | `LLM_MAX_TOKENS` | `2048` | **Não** é o orçamento dos juízes nem dos classificadores, ver `JURY_LLM_MAX_TOKENS` e `CLASSIFIER_LLM_MAX_TOKENS`. Na prática só o `TaskClassifier` (que nem chama o LLM) e o agente conversacional ficam com ele |
+| `LLM_TIMEOUT` | `LLM_TIMEOUT` | `60` (s) | Vale para todo `LLMClient`, juízes inclusive |
 
 ## Retry e fallback (todas as chamadas via `LLMClient`)
 
@@ -50,6 +57,16 @@ derivado de `PROVIDERS` na mesma ordem. `name == "typesafe"` é o que faz
 com `fallbacks=()`: um jurado respondendo com o modelo de outro vendor
 quebraria a independência do painel.
 
+⚠️ Diferente de `LLM_FALLBACK_PROVIDERS`, **`JURY_PROVIDERS` não descarta
+provider sem credencial**: as três entradas de `PROVIDERS` sempre viram
+juízes. Como os defaults do Typesafe (`LLM_MODEL_TYPESAFE`,
+`TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`) são strings vazias, um ambiente
+sem Typesafe configurado ainda tem o juiz Typesafe no painel, e ele falha
+em toda chamada (URL sem protocolo). O mesmo vale para uma `OPEN_AI_API_KEY`
+vazia (401). Como o painel não isola a falha de um juiz, isso derruba o
+estágio 3 — ver [jury.md](jury.md#falhas-de-um-juiz). Para rodar com menos
+juízes, passe `providers=` explícito ao `EvaluatorPanel`.
+
 `JURY_LLM_MAX_TOKENS` (default `8000`): orçamento de tokens passado só pros
 `LLMEvaluator`s (não afeta `LLM_MAX_TOKENS`/o agente conversacional, nem o
 Typesafe, que não usa esse parâmetro). Precisa ser bem maior que o padrão
@@ -61,10 +78,21 @@ texto vazio/cortado (`finish_reason: "length"`). Ver [jury.md](jury.md).
 ## Classificadores do pipeline
 
 `CLASSIFIER_LLM_MAX_TOKENS` (default `8000`): orçamento dos estágios que não
-são o júri mas também pedem JSON estruturado a um modelo de raciocínio — os
-três classificadores do `SemanticAnalyzer`
-([context_analysis.md](context_analysis.md)) e a geração de critérios
-dinâmicos do `CriteriaGenerator` ([rule_generator.md](rule_generator.md)).
+são o júri mas também pedem JSON estruturado a um modelo de raciocínio —
+todo classificador construído pelo `JSONClassifier`
+([shared.md](shared.md#llmclassifierpy--jsonclassifier)), ou seja, os três
+do `SemanticAnalyzer` e os quatro do `IntentAnalyzer`
+([context_analysis.md](context_analysis.md)); a geração de critérios
+dinâmicos do `CriteriaGenerator` ([rule_generator.md](rule_generator.md));
+e o cliente de `scripts/eval_intent_accuracy.py`.
+
+`CLASSIFIER_LLM_TEMPERATURE` (default `0.0`): temperatura dos clientes
+criados pelo `JSONClassifier` (estágio 1). Classificar tem uma resposta
+certa, e amostrar com o `LLM_TEMPERATURE` global (0.7) só adiciona
+variância: medido no goldenset Bitext, duas runs do mesmo prompt diferiam
+~1pp só pelo sampler. ⚠️ O `CriteriaGenerator` **não** usa este valor —
+constrói seu cliente só com `max_tokens`, então gera critérios dinâmicos a
+0.7.
 
 Mesma causa do `JURY_LLM_MAX_TOKENS`, mas com uma falha **silenciosa**: cada
 classificador degrada de forma independente, então um orçamento pequeno não
@@ -83,7 +111,7 @@ vazio). O `LLMClient` agora loga um aviso nomeando essa causa sempre que
 | `DB_HOST`/`DB_PORT`/`DB_USER`/`DB_PASSWORD`/`DB_NAME` | `localhost`/`5432`/`admin`/``/`adapteval_agent` | Postgres, usado por `PostgresConnector` e no DSN do `PostgresSaver` (checkpointer do LangGraph) |
 | `USE_POSTGRES_MEMORY` | `False` | Liga persistência do histórico de avaliações (`HistoryTracker`) e do checkpointer do LangGraph em Postgres; sem isso, tudo fica só em memória do processo |
 | `USE_POSTGRES_CRITERIA` | `True` | Lê/grava o catálogo de rubricas (`evaluation_criteria`) no Postgres. Vem ligado porque o catálogo é a fonte de verdade da rubrica, não um arquivo opcional — ver [rule_generator.md](rule_generator.md#criteria_storepy--criteriarepository). Com `false`, ou sem banco acessível, o catálogo roda em memória: serve as mesmas rubricas padrão, mas critérios criados em runtime morrem com o processo |
-| `VECTOR_DB_HOST`/`VECTOR_DB_PORT`/`VECTOR_DB_NAME` | `localhost`/`6379`/`adapteval_vectors` | Lidas mas só consumidas pelo `VectorStore` placeholder (não conectado a nada real) |
+| `VECTOR_DB_HOST`/`VECTOR_DB_PORT`/`VECTOR_DB_NAME` | `localhost`/`6379`/`adapteval_vectors` | Lidas mas não consumidas por ninguém — nem pelo `VectorStore` placeholder, que tem `localhost:6379` como default no próprio construtor |
 
 ## Logging / processamento
 
@@ -97,8 +125,8 @@ vazio). O `LLMClient` agora loga um aviso nomeando essa causa sempre que
 
 | Variável | Default | Uso |
 |---|---|---|
-| `CONFIDENCE_THRESHOLD` | `0.7` | Default de `HumanInTheLoop.should_request_review` (mas o valor real passado por `jury_evaluation_node` usa o default do método, não lê esta env var diretamente — cuidado ao reconfigurar) |
-| `MIN_EVALUATORS` | `3` | Documental — bate com o tamanho de `JURY_PROVIDERS`, mas `EvaluatorPanel` não valida esse mínimo em runtime |
+| `CONFIDENCE_THRESHOLD` | `0.7` | **Não é lida por nenhum módulo.** O `0.7` de `HumanInTheLoop.should_request_review` é um default literal do método, não esta variável — mudar a env não muda nada. E o limiar efetivo do pipeline é 0.9, não 0.7: ver [jury.md](jury.md#hitlpy--humanintheloop) |
+| `MIN_EVALUATORS` | `3` | Documental — só aparece numa docstring do `EvaluatorPanel`. O tamanho do painel é `len(JURY_PROVIDERS)`, e nada valida esse mínimo em runtime |
 | `USE_HUMAN_IN_THE_LOOP` | `True` | Lida mas não checada em nenhum `if` do pipeline atual — o HITL é sempre acionado quando a confiança é baixa, independente desta flag |
 | `CACHE_SIZE_MB`, `CACHE_TTL_HOURS` | `1024`/`24` | `CacheManager` (cache de avaliação por texto de conversa) |
 | `ENABLE_CALIBRATION` | `True` | Lida mas não checada em nenhum lugar — `CalibrationManager` nem é chamado pelo pipeline atual (ver [memory_manager.md](memory_manager.md)) |

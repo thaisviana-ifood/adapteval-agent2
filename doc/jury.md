@@ -24,9 +24,9 @@ DeepSeek e OpenAI). Um `LLMClient` próprio por instância, construído com:
   juiz **não** tem cadeia de fallback entre providers. Um jurado que
   respondesse silenciosamente com o modelo de outro vendor quebraria a única
   propriedade em que o painel se sustenta (um provider por jurado, nenhum
-  vendor se avaliando). Se o provider de um juiz estiver fora, ele some da
-  votação (ver `_vote_on_criterion`: quem não vota não conta), em vez de ser
-  personificado pelo vizinho.
+  vendor se avaliando). Sem fallback, esgotadas as tentativas o
+  `LLMClient` **levanta** o erro — e o painel hoje não o captura (ver
+  [Falhas de um juiz](#falhas-de-um-juiz)).
 
 - `_build_eval_prompt`: monta `criteria_text` (`"- Nome: descrição"` por
   critério) e chama o template Langfuse `llm_evaluation` (ver
@@ -40,7 +40,12 @@ DeepSeek e OpenAI). Um `LLMClient` próprio por instância, construído com:
   modelo não respondeu nesse formato simplesmente não entra no dict
   `verdicts`** — o juiz "se abstém" daquele critério em vez de receber um
   valor forçado/adivinhado. `Confidence:` é parseada à parte (default 0.5
-  se ausente ou não numérica).
+  se ausente ou não numérica). Uma resposta vazia (orçamento esgotado em
+  raciocínio, `finish_reason: "length"`) vira abstenção em **todos** os
+  critérios, não erro.
+- `get_name()` devolve `LLM-<provider>` (`LLM-deepseek`, `LLM-openai`) — é
+  a chave do voto e o prefixo das métricas `<evaluator>.<criterio>` na
+  saída.
 - Retorna `{ verdicts: {criterio: bool}, confidence: float, reasoning: str,
   evaluator, evaluator_type }`.
 
@@ -64,6 +69,15 @@ pergunta tipada por critério, tipo `"noul"` (yes/no).
   `confidence = abs(noul - 0.5) * 2` (0.5 de resposta = confiança 0; 0.0 ou
   1.0 = confiança máxima). Guardado por critério em
   `criterion_confidences`.
+- **O Typesafe não se abstém.** Uma pergunta sem resposta em `answers`
+  cai em `noul = 0.5`, ou seja `verdict = True` com confiança `0.0` — um
+  voto `True` de fato, não uma ausência. Com confiança 0 ele não pesa na
+  confiança do critério, mas conta na maioria.
+- `get_name()` é fixo: `"LLM-typesafe"`.
+- Chamada traceada manualmente no Langfuse
+  (`start_as_current_observation`, `as_type="generation"`), já que o
+  `TypesafeClient` é `httpx` puro e não passa pelo wrapper
+  `langfuse.openai`.
 - Retorna `{ verdicts, criterion_confidences, confidence (média das
   criterion_confidences), evaluator, evaluator_type }`.
 
@@ -79,7 +93,11 @@ código morto/histórico, mantido no arquivo mas não instanciado por ninguém.
 `__init__(providers=None)` instancia um `TypesafeEvaluator` para o provider
 `"typesafe"` e um `LLMEvaluator` para cada outro provider de
 `JURY_PROVIDERS` (default: DeepSeek, OpenAI, Typesafe — 3 juízes, batendo
-com `MIN_EVALUATORS=3`).
+com `MIN_EVALUATORS=3`). Faz `providers or JURY_PROVIDERS`, então
+`providers=[]` **não** dá um painel vazio, dá o configurado; para testes,
+substitua `panel.evaluators` depois de construir. Nenhum provider é
+contatado na construção, e nenhuma credencial é validada ali — juiz sem key
+só falha na hora de avaliar.
 
 `evaluate(response, criteria, context)`:
 
@@ -133,6 +151,32 @@ flowchart TD
     V --> P[panel_result: verdicts, pass_rate, confidence, average_score]
 ```
 
+### Falhas de um juiz
+
+⚠️ **Hoje um juiz que falha derruba o painel inteiro, e não sai da
+votação.** `evaluate` chama `pool.map(...)` sem `try/except` em volta de
+cada `evaluator.evaluate`, então a exceção de um juiz é relançada por
+`list(pool.map(...))`. Ela sobe por `jury_evaluation_node` e
+`run_pipeline`, e a avaliação inteira falha. Os checkpoints dos estágios 1
+e 2 ficam salvos sob o `thread_id`. Em `scripts/run_deep_agent.py` o item
+vira `{"id": ..., "error": "..."}` e o lote segue.
+
+Os casos que levantam:
+
+- `LLMEvaluator`: provider fora do ar depois de `LLM_MAX_RETRIES`
+  tentativas, key inválida ou vazia (401), modelo inexistente, ou 400 de
+  requisição. Com `fallbacks=()` não há próximo target, então o
+  `LLMClient` levanta o último erro.
+- `TypesafeEvaluator`: qualquer erro do `TypesafeClient.ask` (3 tentativas
+  com backoff em 5xx/429/rede), **inclusive a configuração vazia**, que é o
+  default (`TYPESAFE_BASE_URL=""` → `httpx.UnsupportedProtocol`). Ver
+  [config.md](config.md#júri-evaluatorpanel).
+
+A abstenção (critério ausente de `verdicts`) só acontece quando o juiz
+**responde** mas não no formato esperado. Para obter o comportamento
+"provider fora sai da votação", o painel teria que capturar a exceção por
+juiz e devolver `{"verdicts": {}, "evaluator": nome}`.
+
 ## `accuracy.py` — `AccuracyCalculator`
 
 Compara a nota do painel (`average_score`, o número de compatibilidade
@@ -140,6 +184,8 @@ Compara a nota do painel (`average_score`, o número de compatibilidade
 `{"score": float, ...}`). Sem dados carregados, sempre devolve
 `{"accuracy": 0.5, "confidence": 0.0}` — é por isso que os runs sem dataset
 anotado sempre mostram `final.accuracy = 5.0, confianca = 0.0` na saída.
+**Nenhum caminho do pipeline chama `load_annotated_data`** — nem lê
+`ANNOTATED_DATA_DIR` —, então hoje esse é o resultado de toda run.
 `calculate_accuracy` mede `accuracy = 1 - |predicted - média_referência|/10`.
 Também tem `calculate_criterion_accuracy` (por critério individual,
 numérico ou categórico) e `compare_to_baseline` — nenhum dos dois é chamado
@@ -154,6 +200,12 @@ Gerencia fila de revisão humana em memória (não persiste em banco).
   borderline `[4.5, 5.5]` e a confiança for menor que
   `threshold + 0.2`. É essa função que `jury_evaluation_node` chama com a
   `confidence` do painel (a média de confiança dos vereditos de critério).
+  ⚠️ O nó chama `should_request_review(confidence)` **sem passar
+  `score`**, então vale o default `5.0`, que está sempre na faixa
+  borderline: **o limiar efetivo do pipeline é `0.7 + 0.2 = 0.9`**, não
+  0.7: toda avaliação com confiança de painel abaixo de 0.9 sai com
+  `human_review_requested: true`. O `average_score` real do painel só é
+  usado depois, em `request_review`.
 - `request_review(...)` guarda a solicitação em `pending_reviews`.
 - `submit_feedback(...)` registra a nota/feedback humano e calcula
   `discrepancy` vs. a nota automática — não há nenhum caller desse método

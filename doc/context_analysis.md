@@ -27,13 +27,58 @@ nem `complexity_score` no nível raiz. Quem precisar delas (como o
 `jury_evaluation_node`) tem que ler `context["complexity"]["complexity_score"]`
 e pegar `task_type` de outro lugar (`rule_generation`).
 
+Custo: `structural` e `complexity` não chamam LLM; `semantic` faz 3
+chamadas e `intent` até 3 (1 se não houver turno do assistente; 2 se a
+intenção do usuário falhar, porque aí o alinhamento não é pedido). São
+sequenciais — o `ContextAnalyzer` roda as 4 dimensões em série —, então
+uma conversa normal custa **6 chamadas de LLM** só no estágio 1.
+
+### Três jeitos de separar turnos
+
+O estágio 1 não tem um parser de turnos único, e eles discordam em casos
+de borda:
+
+| Quem | Como | Turno sem marcador |
+|---|---|---|
+| `structural.py` | regex `(User:\|Assistant:)` em **qualquer posição** do texto | ignorado |
+| `semantic.py` (topics) e `agent/nodes.py` | `shared.utils.parse_conversation_turns`: split em `\n\n`, papel pelo prefixo do bloco | vira `assistant` |
+| `intent.py` | regex `^\s*(user\|assistant)\s*:` por linha, case-insensitive | ignorado |
+
+Consequências: um `"User:"` citado no meio de uma resposta abre um turno
+novo para o `structural.py`. Um bloco sem prefixo (ex: parágrafo de uma
+resposta separado por linha em branco) vira um turno `assistant` extra
+para os outros. O `intent.py` tem o próprio regex justamente para que uma
+utterance sem rótulo não pareça um turno do assistente.
+
 ## `structural.py` — `StructuralAnalyzer`
 
-Conta turnos por linha que começa com `"User:"`/`"Assistant:"`. Produz:
-`total_turns`, `user_turns`, `assistant_turns`, `speaker_pattern` (lista
-`["user","assistant",...]` com repetições consecutivas colapsadas via
-`itertools.groupby`), `avg_user_turn_length`/`avg_assistant_turn_length`
-(em palavras) e `turn_distribution_ratio` (`user_turns/assistant_turns`).
+Separa turnos com o regex `_TURN_PATTERN` (cada `User:`/`Assistant:` até o
+próximo marcador, em qualquer posição — não precisa estar no começo da
+linha). Tudo aqui é estatístico (contagem, `CountVectorizer`,
+`TfidfVectorizer`, regex de emoji). Produz:
+
+- `total_turns`, `user_turns`, `assistant_turns`;
+- `speaker_pattern`: `["user","assistant",...]` com mensagens consecutivas
+  do mesmo falante colapsadas via `itertools.groupby` (reflete a alternância,
+  não o número de mensagens);
+- `avg_user_turn_length`/`avg_assistant_turn_length` (em palavras) e
+  `turn_distribution_ratio` (`user_turns/assistant_turns`, 0 sem turno do
+  assistente);
+- `consecutive_speaker_stats`: `run_lengths`,
+  `max_consecutive_same_speaker`, `max_consecutive_user`,
+  `max_consecutive_assistant` e `consecutive_runs_count` (sequências de
+  mais de uma mensagem do mesmo falante);
+- `user_vocabulary`/`assistant_vocabulary`: vocabulário de cada lado
+  (`CountVectorizer`, sem stopwords) sobre o texto normalizado por
+  `preprocess_text`;
+- `user_top_tfidf_terms`/`assistant_top_tfidf_terms`: top 10 termos por
+  TF-IDF médio entre os turnos de cada lado (sem filtro de stopwords, ao
+  contrário de `topics` no `semantic.py`);
+- `user_emoji_analysis`/`assistant_emoji_analysis`: `total_emoji_count`,
+  `unique_emoji_count` e `emoji_frequency` (via `shared/emoji.py`).
+
+Nenhum desses campos é consumido pelos estágios seguintes hoje: eles vão
+para o estado/checkpoint e para os dumps de `scripts/run_context_analysis.py`.
 
 ## `semantic.py` — `SemanticAnalyzer`
 
@@ -93,11 +138,15 @@ afetados. `classifier_failures == []` é o sinal de que a parte LLM saiu
 completa; os campos estatísticos nunca degradam.
 
 Esse isolamento tem um custo: orçamento de tokens curto não quebra nada, só
-esvazia o campo. Por isso o `SemanticAnalyzer` constrói seu `LLMClient` com
+esvazia o campo. Por isso o `JSONClassifier` (usado pelo `SemanticAnalyzer`
+e pelo `IntentAnalyzer`) constrói seu `LLMClient` com
 `max_tokens=CLASSIFIER_LLM_MAX_TOKENS` (default `8000`) em vez do
-`LLM_MAX_TOKENS` (2048) — com o default, o classificador de key phrases
+`LLM_MAX_TOKENS` (2048), e com `temperature=CLASSIFIER_LLM_TEMPERATURE`
+(default `0.0`) — com o orçamento default, o classificador de key phrases
 gastava os 2048 tokens inteiros em raciocínio e devolvia conteúdo vazio em
-toda conversa. Ver [config.md](config.md).
+toda conversa. Ver [config.md](config.md#classificadores-do-pipeline). Esse
+cliente **tem** a cadeia de fallback padrão (`LLM_FALLBACK_PROVIDERS`), ao
+contrário dos juízes.
 
 ## `complexity.py` — `ComplexityAnalyzer`
 
@@ -109,12 +158,26 @@ score = word_length_score * 0.3 + sentence_length_score * 0.4 + diversity_score 
 
 onde `word_length_score = min(avg_word_length/0.5, 10)`,
 `sentence_length_score = min(avg_sentence_length/1.0, 10)` e
-`diversity_score = semantic_diversity * 10`. Também conta termos técnicos
-(lista fixa: `algorithm`, `api`, `database`, ...), `?` e `!`.
+`diversity_score = semantic_diversity * 10`; o resultado é capado em 10 e
+arredondado a 2 casas. Também devolve os componentes brutos
+(`avg_word_length`, `avg_sentence_length`, `semantic_diversity`),
+`technical_terms_count` (quantos termos **distintos** de uma lista fixa —
+`algorithm`, `api`, `database`, ... — aparecem como substring, não quantas
+ocorrências), `question_count` e `exclamation_count`. Os três últimos não
+entram no score.
+
+⚠️ **O score satura.** `word_length_score` chega a 10 com palavras de 5
+letras em média, e `sentence_length_score` com 10 palavras por "sentença"
+(o texto é quebrado só em `.`, então uma conversa sem ponto final é uma
+sentença só). O texto analisado inclui os marcadores `User:`/`Assistant:`.
+Resultado: até uma conversa trivial passa de 8. Medido:
+`"User: hi\n\nAssistant: Hello! How can I help?"` dá **8.82**, e uma troca
+curta sobre redes neurais dá 9.53.
 
 Esse `complexity_score` é o que `rule_generator/criteria.py` usa para decidir
-se adiciona o critério dinâmico "Technical Depth" (limiar > 7), e o que
-`metrics/final_score.py` usa no componente `context`.
+se adiciona o critério "Technical Depth" (gatilho `> 7`) — e, pela
+saturação acima, o gatilho dispara em praticamente toda conversa. É também
+o que `metrics/final_score.py` usa no componente `context`.
 
 ## `intent.py` — `IntentAnalyzer`
 

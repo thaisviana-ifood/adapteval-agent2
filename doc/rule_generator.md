@@ -18,12 +18,30 @@ importada de `data/rubrics/*.csv`.
 `classify(context)` é **rule-based, não usa LLM** (apesar de instanciar um
 `LLMClient`/`PromptManager` no `__init__` — não são usados no método
 `classify` atual). Casa `user_intents` + `topics` (de `context_analysis`)
-contra um dicionário fixo de keywords por tipo de tarefa
-(`question_answering`, `code_generation`, `text_summarization`,
-`instruction_following`, `creative_writing`); sem match, retorna `"general"`.
-Confiança é sempre fixa em `0.7`. Também devolve `templates` e
-`recommended_evaluators` (listas fixas por tipo de tarefa) — hoje não são
-consumidos por mais nenhum lugar do pipeline atual.
+contra um dicionário fixo de keywords por tipo de tarefa, por **igualdade
+exata** de token e na ordem abaixo — o primeiro tipo com qualquer keyword
+presente vence:
+
+| Tipo | Keywords |
+|---|---|
+| `question_answering` | `answer`, `question`, `explain`, `clarify` |
+| `code_generation` | `code`, `function`, `implement`, `algorithm` |
+| `text_summarization` | `summarize`, `summary`, `abstract`, `brief` |
+| `instruction_following` | `follow`, `instruction`, `step`, `process` |
+| `creative_writing` | `write`, `create`, `compose`, `story` |
+
+Sem match, retorna `"general"`. A ordem importa: uma conversa em que o
+usuário pede para *explicar* um código cai em `question_answering`, não em
+`code_generation`. Confiança é sempre fixa em `0.7`. Também devolve
+`templates` e `recommended_evaluators` (listas fixas por tipo de tarefa) —
+hoje não são consumidos por mais nenhum lugar do pipeline atual.
+
+`self.task_types` lista também `translation`, `classification` e
+`reasoning`, mas **nenhuma regra devolve esses tipos**: eles só aparecem
+em `SIMILAR_TASKS` (ver abaixo) e no catálogo, não como saída do
+classificador. Na prática os tipos possíveis são os 5 da tabela mais
+`general`, e destes só `question_answering`, `code_generation`,
+`text_summarization` e `general` têm objetivos próprios.
 
 ## `objectives.py` — `ObjectiveDefinition`
 
@@ -32,14 +50,22 @@ Tabela estática (`objectives_map`) por tipo de tarefa
 qualquer outro tipo cai em `general`), cada entrada com `primary`,
 `secondary` e `success_criteria`.
 
-- `get_objectives(task_type)`: devolve a entrada da tabela.
+- `get_objectives(task_type)`: devolve a entrada da tabela. **É o que
+  `rule_generation_node` chama**, e é essa saída (`primary`, `secondary`,
+  `success_criteria`) que `CriteriaGenerator` recebe como `objectives`.
 - `define_success(task_type, additional_criteria=None)`: enriquece com
   `must_haves` (= `success_criteria`), `nice_to_haves` (=
   `additional_criteria`) e `failure_conditions` (outra tabela estática,
-  `_get_failure_conditions`). É essa saída que `CriteriaGenerator` consome
-  como `objectives`.
+  `_get_failure_conditions`). **Não é chamado pelo pipeline** — o
+  `CriteriaGenerator` aceita os dois formatos (lê `success_criteria` e cai
+  em `must_haves`), mas `failure_conditions` e `nice_to_haves` nunca chegam
+  à rubrica hoje.
 - `define_subgoals(task_type)`: checkpoints intermediários
   (`code_generation`/`general`) — não usado pelo pipeline atual.
+
+Como `instruction_following` e `creative_writing` não têm entrada,
+caem nos objetivos de `general` — e os `success_criteria` de `general`
+(`Addresses user need`, ...) entram na rubrica deles.
 
 ## `criteria_store.py` — `CriteriaRepository`
 
@@ -180,21 +206,28 @@ critério em vez de dar uma nota holística — ver [jury.md](jury.md)).
      `complexity_score > 7`, `Problem Solving` se `"fix"` estiver em
      `user_intents` — mas o texto, o peso e o histórico vêm do catálogo.
      Gatilho que dispara para um nome ausente do catálogo não aplica nada
-     (é assim que deletar a linha aposenta o critério de verdade);
+     (é assim que deletar a linha aposenta o critério de verdade).
+     ⚠️ Como o `complexity_score` satura (ver
+     [context_analysis.md](context_analysis.md#complexitypy--complexityanalyzer)),
+     `Technical Depth` entra em praticamente toda rubrica;
    - os **must-haves da tarefa** (`objectives["success_criteria"]` /
-     `must_haves`), via `get_or_create` — os novos entram no catálogo aqui;
+     `must_haves`), via `get_or_create` — os novos entram no catálogo aqui,
+     com a descrição `"Does the response satisfy: <nome>?"`;
    - o que o catálogo **aprendeu sobre a tarefa** e sobre as similares
      (`get_for_task`), limitado a `_MAX_TASK_CRITERIA = 6`, porque cada
      critério extra é mais um veredito no prompt de cada juiz.
 3. **`_generate_dynamic_criteria`**: **essa é a única parte do módulo que
    chama LLM** — usa o prompt `dynamic_criteria_generation` (gerenciado via
-   `PromptManager`/Langfuse), com o cliente construído com
-   `max_tokens=CLASSIFIER_LLM_MAX_TOKENS` (não o `LLM_MAX_TOKENS` default:
-   é um prompt que pede JSON a um modelo de raciocínio e com orçamento
-   pequeno devolvia resposta vazia — ver
-   [config.md](config.md#classificadores-do-pipeline)), para o modelo propor
-   até 3 critérios extras
-   específicos do contexto, sem duplicar os já existentes. Parseia um array
+   `PromptManager`/Langfuse) com um resumo do contexto (`topics`,
+   `user_intents`, `complexity_score`), dos objetivos e dos critérios já
+   escolhidos, e pede ao modelo até 3 critérios extras específicos do
+   contexto, sem duplicar os já existentes. O cliente é construído com
+   `max_tokens=CLASSIFIER_LLM_MAX_TOKENS`, não o `LLM_MAX_TOKENS` default:
+   é um prompt que pede JSON a um modelo de raciocínio, e com orçamento
+   pequeno devolvia resposta vazia (ver
+   [config.md](config.md#classificadores-do-pipeline)). A temperatura e a
+   cadeia de fallback, porém, são as padrão (`LLM_TEMPERATURE` 0.7,
+   `LLM_FALLBACK_PROVIDERS`), não as dos classificadores. Parseia um array
    JSON da resposta (`_parse_dynamic_criteria`); qualquer erro de parse ou
    falha de chamada resulta em lista vazia (fail-open, não quebra o
    pipeline). Cada proposta passa por `get_or_create`, então **entra no

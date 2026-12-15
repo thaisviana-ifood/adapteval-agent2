@@ -46,13 +46,21 @@ compartilhado e o checkpointer tira um snapshot após cada nó.
 - `run_pipeline(conversation, evaluation_id=None, user_id=None, tags=None, metadata=None)`:
   ponto de entrada principal.
   1. Checa cache (`PipelineNodes.get_cached_evaluation`, chave = hash da
-     conversa) — se houver hit, devolve sem rodar o grafo (⚠️ não gera novos
-     checkpoints nesse caso).
+     conversa) — se houver hit, devolve sem rodar o grafo. ⚠️ Nesse caso
+     não há checkpoint nem trace no Langfuse para o novo `evaluation_id`, e
+     o `relatorio_consolidacao_metricas.evaluation_id` devolvido é o da
+     **primeira** avaliação daquela conversa, não o pedido agora.
   2. `evaluation_id` também é usado como `thread_id` do LangGraph e como
      `session_id` do Langfuse, então dá pra retomar/inspecionar a run depois
      por qualquer um dos dois.
   3. Invoca o grafo com tracing do Langfuse acoplado (se configurado).
   4. Salva o `evaluation_output` no cache antes de devolver.
+
+  Não há tratamento de erro aqui: uma exceção em qualquer nó sobe direto
+  para quem chamou, sem cachear nada. Os snapshots dos nós que já
+  terminaram continuam no checkpointer, sob o `thread_id`. O caso mais
+  comum é um juiz falhando no estágio 3 (ver
+  [jury.md](jury.md#falhas-de-um-juiz)).
 
 ### `nodes.py` — `PipelineNodes` e os 4 nós
 
@@ -61,9 +69,18 @@ outros módulos) para não recriá-los a cada chamada.
 
 - **`context_analysis_node`**: extrai `response`/`query` da conversa
   (`_extract_response_and_query`, pega o último turno assistant e o user
-  anterior) e roda `ContextAnalyzer.analyze`.
-- **`rule_generation_node`**: classifica a tarefa, define objetivos, gera
-  critérios (rubrica) e roda os checks heurísticos.
+  anterior) e roda `ContextAnalyzer.analyze`. ⚠️ Os turnos vêm de
+  `parse_conversation_turns`, que separa em `\n\n` e trata bloco sem
+  prefixo como turno de assistente. Uma última resposta com vários
+  parágrafos é cortada: `"Assistant: Primeiro.\n\nSegundo."` faz a
+  `response` avaliada pelo júri ser só `"Segundo."` (ver
+  [shared.md](shared.md#utilspy)). A análise de contexto, por outro lado,
+  recebe a conversa inteira.
+- **`rule_generation_node`**: classifica a tarefa, pega os objetivos
+  (`ObjectiveDefinition.get_objectives`, não `define_success`), gera
+  critérios (rubrica) e roda os checks heurísticos sobre `response`/`query`.
+  Grava em `rule_generation`: `task_type`, `classification`, `objectives`,
+  `criteria` e `heuristics`.
 - **`jury_evaluation_node`**: monta `jury_context` — **importante**: o
   `context_analysis` não carrega `task_type` (isso vem de
   `rule_generation`) nem `complexity_score` no nível esperado pelos
@@ -80,11 +97,18 @@ outros módulos) para não recriá-los a cada chamada.
   e "Complexity: unknown", não importa a conversa real (bug já corrigido,
   mas fácil de reintroduzir se esse nó for reescrito). Depois chama
   `EvaluatorPanel.evaluate` e, se a confiança do painel for baixa, aciona
-  `HumanInTheLoop.request_review`.
+  `HumanInTheLoop.request_review`. A chamada é
+  `should_request_review(confidence)` sem `score`, o que põe o limiar
+  efetivo em 0.9 (ver [jury.md](jury.md#hitlpy--humanintheloop)). Grava o
+  resultado do painel mais `human_review_requested` em `jury_evaluation`.
 - **`metrics_aggregation_node`**: calcula `accuracy` (contra dados anotados,
-  se houver), chama `FinalScoreCalculator`, monta o relatório, registra no
-  `HistoryTracker`, roda `ErrorDetector`, e finalmente chama
-  `_build_evaluation_output` para montar o JSON final.
+  se houver — hoje nunca há), chama `FinalScoreCalculator`, monta o
+  relatório e chama `_build_evaluation_output` para montar o JSON final.
+  Depois registra no `HistoryTracker` e roda o `ErrorDetector` (que hoje
+  acusa 2 erros em toda run, ver
+  [memory_manager.md](memory_manager.md#error_detectionpy--errordetector)).
+  Grava `metrics_aggregation` (`accuracy_metrics`,
+  `final_score_breakdown`, `evaluation_report`) e `evaluation_output`.
 
 #### `_build_evaluation_output`
 
@@ -100,7 +124,16 @@ Função módulo-level (não é método) que monta o `EvaluationOutput`
   painel), gera uma métrica `"jury.<criterio>"`.
 - Para cada componente em `final_score["component_breakdown"]`, gera uma
   métrica `"final.<componente>"` em escala 0-10 (`jury`, `heuristic`,
-  `accuracy`, `context`).
+  `accuracy`, `context`). A `confianca` de cada uma vem de lugares
+  diferentes: `jury` = confiança do painel; `heuristic` = o próprio
+  `pass_rate` das heurísticas; `accuracy` = confiança do
+  `AccuracyCalculator` (0.0 sem dados anotados); `context` = a
+  `overall_confidence` final (não há confiança própria do componente de
+  contexto).
+
+`nota_confianca_global` e `relatorio_consolidacao_metricas.confidence` são
+a mesma `overall_confidence` de `FinalScoreCalculator` — que, sem dados
+anotados, nunca passa de 0.7 (ver [metrics.md](metrics.md)).
 
 ### `schema.py` — contrato de saída (Pydantic)
 
@@ -129,9 +162,19 @@ sozinho.
   com `LLM_MODEL`/`LLM_API_KEY`/etc. de `config.py` — **não** é o mesmo
   modelo dos juízes, é o modelo do próprio agente conversacional), com o
   mesmo checkpointer do grafo.
-- `evaluate_conversation(conversation, thread_id=None, ...)`: invoca o
-  agente e faz `json.loads` na resposta final (com fallback pra
-  `{"raw_response": ...}` se não for JSON válido).
+- `evaluate_conversation(conversation, thread_id=None, user_id=None,
+  tags=None, metadata=None)`: invoca o agente e faz `json.loads` na resposta
+  final (com fallback pra `{"raw_response": ...}` se não for JSON válido).
+  ⚠️ Sem `thread_id`, todas as chamadas usam o mesmo thread fixo
+  (`"deep-agent-eval"`), então o histórico de mensagens do agente **se
+  acumula** entre avaliações no checkpointer. Passe um `thread_id` por
+  conversa.
+- A ferramenta chama `run_pipeline(conversation)` **sem `evaluation_id`**,
+  então o pipeline gera o seu (`eval-<uuid>`). O `thread_id` do agente e o
+  `thread_id` do grafo do pipeline são ids diferentes: inspecionar os
+  checkpoints por nó de uma run feita via agente exige achar esse id
+  gerado. Via `run_pipeline` direto, os dois são o `evaluation_id` que você
+  passou.
 - **Para uso programático, prefira `run_pipeline` diretamente** — é o mesmo
   resultado, sem o custo/risco de passar por uma chamada de chat extra.
 

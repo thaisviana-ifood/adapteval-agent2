@@ -18,7 +18,12 @@ limite de tamanho (`CACHE_SIZE_MB`, default 1024MB — ao estourar, evict das
   novo — isso é importante pra quem escreve testes ou datasets com
   conversas repetidas.
 - `get`/`set`/`delete`/`clear`: operações básicas. `get_stats()` devolve
-  hit rate, tamanho total, etc.
+  hit rate, tamanho total, etc. Uma entrada expirada é removida no `get`
+  (conta como miss só pela ausência, não incrementa `misses`).
+- O valor cacheado é o `evaluation_output` inteiro, inclusive o
+  `evaluation_id` da run que o produziu (ver [agent.md](agent.md)).
+- `cache_agent_memory`/`get_agent_memory`: atalhos com chave
+  `agent_memory_<id>`; não usados pelo pipeline.
 - Não persiste em disco nem é compartilhado entre processos.
 
 ## `history.py` — `HistoryTracker`
@@ -53,11 +58,20 @@ bem formado:
 - `_check_format_issues`: `reasoning` vazio.
 
 `metrics_aggregation_node` chama `detect_errors(final_score, {})` — repare
-que passa o **`final_score` breakdown**, não o `evaluation_output` final;
-por isso os campos checados (`final_score`, `confidence`, `reasoning`) nem
-sempre batem 1:1 com o que existe nesse dict (ex: `reasoning` normalmente
-não está presente ali, então o check de formato quase sempre "acerta" por
-ausência de campo, não por conteúdo vazio).
+que passa o **`final_score` breakdown** de `FinalScoreCalculator`, não o
+`evaluation_output` final. Esse dict tem `final_score` e
+`overall_confidence`, mas **não** `confidence` nem `reasoning`. O
+resultado é determinístico:
+
+- `_check_missing_criteria` acusa `confidence` e `reasoning` ausentes em
+  **toda** run (2 erros `severity: "high"`), e o nó loga
+  `"Found 2 evaluation errors"` sempre — o warning não indica problema real.
+- `_check_inconsistencies` e `_check_format_issues` nunca disparam (dependem
+  de `confidence`/`reasoning` estarem presentes).
+- Só `_check_invalid_values` sobre `final_score` faz alguma checagem real.
+
+Os erros são só logados: não entram na saída nem no histórico.
+`analyze_error_patterns`/`suggest_fixes` existem mas não são chamados.
 
 ## `calibration.py` — `CalibrationManager` (instanciado mas não usado pelo pipeline atual)
 
